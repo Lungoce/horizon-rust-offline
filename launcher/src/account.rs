@@ -309,6 +309,20 @@ pub fn add_offline(name: &str) -> Result<Account, String> {
         skin: None,
         cape: None,
     };
+    let mut accounts = Accounts::load();
+    add_offline_in(&mut accounts, store(), account.clone())?;
+    accounts.save()?;
+    Ok(account)
+}
+
+/// Adds (or renews) an offline account in `accounts` and its secrets in `store`, selecting it to
+/// play as. Shared by [`add_offline`] and [`launch`] so a stored account whose secrets went missing
+/// is healed instead of refused with [`NEEDS_OWNER`] — offline play never needs Microsoft.
+fn add_offline_in(
+    accounts: &mut Accounts,
+    store: &dyn SecretStore,
+    account: Account,
+) -> Result<(), String> {
     let secrets = Secrets {
         refresh_token: "offline".into(),
         sign_in_required: false,
@@ -317,10 +331,7 @@ pub fn add_offline(name: &str) -> Result<Account, String> {
         xuid: None,
         owns: true,
     };
-    let mut accounts = Accounts::load();
-    accounts.add(store(), account.clone(), &secrets)?;
-    accounts.save()?;
-    Ok(account)
+    accounts.add(store, account, &secrets)
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -364,8 +375,29 @@ pub fn launch(
     let Some(account) = accounts.selected().cloned() else {
         return Err(NoOwner::default());
     };
-    let Some(secrets) = secrets_in(store, &account.uuid) else {
-        return Err(NoOwner::default());
+    let mut account = account;
+    // An offline account whose secrets went missing (a wiped store, a renamed data folder) is
+    // renewed on the spot: offline play needs no Microsoft sign-in, so it must not be refused
+    // with NEEDS_OWNER when Play is pressed.
+    let mut secrets = match secrets_in(store, &account.uuid) {
+        Some(secrets) => secrets,
+        None => {
+            if let Err(e) = add_offline_in(accounts, store, account.clone()) {
+                return Err(NoOwner {
+                    keyring: Some(e),
+                    ..Default::default()
+                });
+            }
+            match secrets_in(store, &account.uuid) {
+                Some(secrets) => secrets,
+                None => {
+                    return Err(NoOwner {
+                        keyring: Some("The offline account was not saved.".into()),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
     };
     let mut pass = Launch::default();
     pass.owner = Some((account.clone(), secrets.clone()));
@@ -509,4 +541,5 @@ pub fn java_player() -> Result<crate::java_launch::Player, String> {
     })
 }
 
+#[cfg(test)]
 mod tests;
