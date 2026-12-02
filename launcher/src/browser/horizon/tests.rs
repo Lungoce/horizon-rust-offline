@@ -1529,3 +1529,44 @@ fn an_old_native_path_that_is_not_a_file_is_left_alone() {
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// The mirror's `index.json` lists only file names; its files live under
+/// `<mirror_base>/files/<name>` (its browse page links `files/${file}`). Converting it must
+/// build the download URL that way, or every install answers 404.
+#[test]
+fn the_mirror_index_points_its_files_under_the_files_folder() {
+    let text = serde_json::json!({
+        "generated_at": "2026-11-29 19:41 UTC",
+        "mirror_base": "https://horizon-mirror.nikitagrimm.de/mods",
+        "mods": [{
+            "id": "skins_3d",
+            "kind": "native-mod",
+            "name": "3D Skins",
+            "version": "2.0.1",
+            "file": "skins_3d-2.0.1.hmod",
+            "sha256": "a".repeat(64),
+            "size": 16512,
+        }],
+    })
+    .to_string();
+    let converted = mirror_index(&text).expect("the mirror index converts");
+    let index = Index::parse(&converted).expect("the converted index parses");
+    let file = &index.project("skins_3d").unwrap().versions[0].file;
+    assert_eq!(
+        file.url,
+        "https://horizon-mirror.nikitagrimm.de/mods/files/skins_3d-2.0.1.hmod"
+    );
+    // A mirror address with a trailing slash gives the same URL, and the file stays on a host
+    // the downloader accepts.
+    let slashed = text.replace("/mods\"", "/mods/\"");
+    let again = Index::parse(&mirror_index(&slashed).unwrap()).unwrap();
+    assert_eq!(again.project("skins_3d").unwrap().versions[0].file.url, file.url);
+    assert!(download::refuse(&FileRef {
+        name: file.name.clone(),
+        url: file.url.clone(),
+        size: file.size,
+        hashes: vec![("SHA-256".into(), file.sha256.clone())],
+    })
+    .is_none());
+}
+

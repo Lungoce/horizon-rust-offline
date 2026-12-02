@@ -137,10 +137,16 @@ pub fn index() -> Result<Arc<Index>, String> {
 fn mirror_index(text: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let list = value.get("mods")?.as_array()?;
-    let base = value
-        .get("mirror_base")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("https://horizon-mirror.nikitagrimm.de/mods");
+    // The mirror keeps its files under `<mirror_base>/files/<name>` (its own browse page links
+    // `files/${file}`); joining the name straight onto `mirror_base` is what answered 404.
+    let base = format!(
+        "{}/files",
+        value
+            .get("mirror_base")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("https://horizon-mirror.nikitagrimm.de/mods")
+            .trim_end_matches('/')
+    );
     let generated = value
         .get("generated_at")
         .and_then(serde_json::Value::as_str)
