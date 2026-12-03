@@ -50,6 +50,20 @@ pub enum Msg {
         run: Option<String>,
         prepared: Box<Result<Command, String>>,
     },
+    /// The game was started off the window's thread: applying the result (the process, the row
+    /// it started from and the error) is cheap, while `backend::spawn` copies files and stamps
+    /// leases and must never hold up a frame.
+    ClientSpawned {
+        run: Option<String>,
+        spawned: Result<super::Running, String>,
+    },
+    /// The same for a Java instance, whose variables for the post-exit command come with it.
+    JavaSpawned {
+        id: String,
+        home: PathBuf,
+        spawned: Result<super::Running, String>,
+        vars: Option<crate::launch::Vars>,
+    },
     /// A modpack step's line (`modpacks`).
     PackLine(String),
     /// A modpack step ended: the pack as it now is.

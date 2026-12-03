@@ -117,10 +117,34 @@ impl Launcher {
                     self.starting_instance = None;
                     let stop = self.pre_launch_stop.take();
                     let cmd = horizon_launcher::launch::unless_stopped(cmd, stop.as_deref());
-                    let spawned = cmd.and_then(|(cmd, vars)| {
-                        self.client_vars = vars;
-                        backend::spawn(Job::Client, cmd, self.tx.clone())
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        // The Windows runtime copy and the lease stamps can take seconds: never
+                        // do them in the frame that drains this message.
+                        let (vars, spawned) = match cmd {
+                            Ok((cmd, vars)) => {
+                                let spawned = backend::spawn(Job::Client, cmd, tx.clone());
+                                (Some(vars), spawned)
+                            }
+                            Err(e) => (None, Err(e)),
+                        };
+                        let _ = tx.send(Msg::JavaSpawned {
+                            id,
+                            home,
+                            spawned,
+                            vars,
+                        });
                     });
+                }
+                Msg::JavaSpawned {
+                    id,
+                    home,
+                    spawned,
+                    vars,
+                } => {
+                    if let Some(vars) = vars {
+                        self.client_vars = vars;
+                    }
                     match spawned {
                         Ok(r) => {
                             self.client = Some(r);
@@ -158,17 +182,11 @@ impl Launcher {
                     match horizon_launcher::launch::unless_stopped(*prepared, stop.as_deref()) {
                         Ok(cmd) => {
                             self.client_home = cmd.get_current_dir().map(|d| d.to_path_buf());
-                            match backend::spawn(Job::Client, cmd, self.tx.clone()) {
-                                Ok(r) => {
-                                    self.client = Some(r);
-                                    self.client_run = run.map(|id| (id, Instant::now()));
-                                    self.step_aside(cx);
-                                }
-                                Err(e) => {
-                                    self.client_error = Some(e);
-                                    account::discard_unread_sessions();
-                                }
-                            }
+                            let tx = self.tx.clone();
+                            std::thread::spawn(move || {
+                                let spawned = backend::spawn(Job::Client, cmd, tx.clone());
+                                let _ = tx.send(Msg::ClientSpawned { run, spawned });
+                            });
                         }
                         // A start that does not happen leaves no session file behind.
                         Err(e) => {
@@ -177,6 +195,17 @@ impl Launcher {
                         }
                     }
                 }
+                Msg::ClientSpawned { run, spawned } => match spawned {
+                    Ok(r) => {
+                        self.client = Some(r);
+                        self.client_run = run.map(|id| (id, Instant::now()));
+                        self.step_aside(cx);
+                    }
+                    Err(e) => {
+                        self.client_error = Some(e);
+                        account::discard_unread_sessions();
+                    }
+                },
                 Msg::Progress(tag, p) => {
                     self.bar = (self.bar.1, p);
                     self.installing = Some((tag, p));

@@ -1560,13 +1560,124 @@ fn the_mirror_index_points_its_files_under_the_files_folder() {
     // the downloader accepts.
     let slashed = text.replace("/mods\"", "/mods/\"");
     let again = Index::parse(&mirror_index(&slashed).unwrap()).unwrap();
-    assert_eq!(again.project("skins_3d").unwrap().versions[0].file.url, file.url);
+    assert_eq!(
+        again.project("skins_3d").unwrap().versions[0].file.url,
+        file.url
+    );
     assert!(download::refuse(&FileRef {
         name: file.name.clone(),
         url: file.url.clone(),
         size: file.size,
-        hashes: vec![("SHA-256".into(), file.sha256.clone())],
+        sha512: None,
+        sha256: Some(file.sha256.clone()),
+        sha1: None,
+        primary: true,
     })
     .is_none());
 }
 
+/// A summary index like the mirror's has no `side`, `capabilities` or native pins: a WASM mod and
+/// a native mod must still install because those facts come from the hash-pinned file, while the
+/// id and version still come from the index.
+#[test]
+fn mirror_mods_install_without_facts_in_the_index() {
+    use std::io::Write;
+    let from_mirror = |id: &str, kind: &str, file: &Path| -> Index {
+        let bytes = fs::read(file).unwrap();
+        let text = serde_json::json!({
+            "generated_at": "2026-11-29 19:41 UTC",
+            "mirror_base": "https://horizon-mirror.nikitagrimm.de/mods",
+            "mods": [{
+                "id": id,
+                "kind": kind,
+                "name": id,
+                "version": "0.1.0",
+                "file": file.file_name().unwrap().to_string_lossy(),
+                "sha256": index::sha256(&bytes),
+                "size": bytes.len(),
+                "game": GAME,
+            }],
+        })
+        .to_string();
+        let converted = mirror_index(&text).expect("the mirror index converts");
+        let mut index = Index::parse(&converted).expect("the converted index parses");
+        let v = &mut index.projects[0].versions[0];
+        assert_eq!(v.side, None, "the mirror doesn't list a side");
+        assert!(
+            v.capabilities.is_empty(),
+            "the mirror lists no capabilities"
+        );
+        v.file.url = format!("file://{}", file.canonicalize().unwrap().display());
+        index
+    };
+
+    // A WASM mod: its manifest says `side = client`, `capabilities = ["registries"]`.
+    let home = scratch("mirror-wasm");
+    let wasm = fixtures().join("coords_hud-0.1.0.hmod");
+    let index = from_mirror("coords_hud", "mod", &wasm);
+    let p = project_of(&index, index.project("coords_hud").unwrap()).unwrap();
+    let done = install_from(&index, true, &p, &home, &|_, _| {}).unwrap();
+    assert_eq!(done[0].file, "horizon-mods/coords_hud.hmod");
+    assert_eq!(done[0].verdict.as_deref(), Some("Unsigned"));
+    assert_eq!(
+        fs::read(home.join(&done[0].file)).unwrap(),
+        fs::read(&wasm).unwrap()
+    );
+    fs::remove_dir_all(home).unwrap();
+
+    // Taking the facts from the file doesn't take the id from it: that still comes from the
+    // index, so a mislabelled file is refused.
+    let home = scratch("mirror-wrong-id");
+    let wrong = home.join("wrong.hmod");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&wrong).unwrap());
+    let mut original = zip::ZipArchive::new(fs::File::open(&wasm).unwrap()).unwrap();
+    for i in 0..original.len() {
+        let mut entry = original.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        if name == "horizon-mod.toml" {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("id = \"coords_hud\"", "id = \"other\"")
+                .into_bytes();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let index = from_mirror("coords_hud", "mod", &wrong);
+    let p = index.project("coords_hud").unwrap();
+    let listed = facts_from_file(p, &p.versions[0], &wrong).unwrap();
+    let error = index::check_file(&index, p, &listed, &wrong).unwrap_err();
+    assert!(error.contains("isn't what the index lists"), "{error}");
+    fs::remove_dir_all(home).unwrap();
+
+    // A native mod: its build pins are in the manifest, not in the mirror's index.
+    let home = scratch("mirror-native");
+    let source = home.join("source.hmod");
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+    for (name, text) in [
+        ("Cargo.toml", "[package]\nname='skins_3d'\nversion='0.1.0'\n".into()),
+        ("src/lib.rs", "fn hook() {}".into()),
+        (
+            "horizon-mod.toml",
+            format!("id='skins_3d'\nname='3D Skins'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='{GAME}'\nhorizon='{a}'\nmixins='{b}'\n"),
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let file = home.join("skins_3d-0.1.0.hmod");
+    fs::rename(&source, &file).unwrap();
+    let index = from_mirror("skins_3d", "native-mod", &file);
+    let p = project_of(&index, index.project("skins_3d").unwrap()).unwrap();
+    let done = install_from(&index, true, &p, &home, &|_, _| {}).unwrap();
+    assert_eq!(done[0].file, "horizon-native-mods/skins_3d.hmod");
+    let bundle = index::native::Bundle::read(&home.join(&done[0].file)).unwrap();
+    assert_eq!(bundle.manifest.native.unwrap().horizon, a);
+    fs::remove_dir_all(home).unwrap();
+}
