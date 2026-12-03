@@ -375,11 +375,10 @@ pub fn launch(
     let Some(account) = accounts.selected().cloned() else {
         return Err(NoOwner::default());
     };
-    let mut account = account;
     // An offline account whose secrets went missing (a wiped store, a renamed data folder) is
     // renewed on the spot: offline play needs no Microsoft sign-in, so it must not be refused
     // with NEEDS_OWNER when Play is pressed.
-    let mut secrets = match secrets_in(store, &account.uuid) {
+    let secrets = match secrets_in(store, &account.uuid) {
         Some(secrets) => secrets,
         None => {
             if let Err(e) = add_offline_in(accounts, store, account.clone()) {

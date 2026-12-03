@@ -9,6 +9,7 @@ use super::{
 };
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::index::{self, Index, Trust};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -177,7 +178,10 @@ fn mirror_index(text: &str) -> Option<String> {
         let summary = field("summary").unwrap_or_default();
         let published = field("published").unwrap_or_default();
         let game = field("game").unwrap_or(GAME);
-        let authors = item.get("authors").cloned().unwrap_or(serde_json::json!([]));
+        let authors = item
+            .get("authors")
+            .cloned()
+            .unwrap_or(serde_json::json!([]));
         let categories = item
             .get("categories")
             .cloned()
@@ -972,6 +976,34 @@ fn install_from(
     install_version(index, local, p, v, home, progress).map(|e| vec![e])
 }
 
+/// The version to check a downloaded file against.
+///
+/// The mirror publishes a file's name, size and SHA-256 but not the facts a registry index lists
+/// for `check_file` (`api`, `side`, `capabilities`, a modpack's mods): see [`mirror_index`]. Those
+/// facts are taken from the file itself instead. Its SHA-256 still pins it to what the mirror
+/// listed, and the id and version still come from the index, so a file under another project's
+/// name (or a different version) is refused. A full registry index — or a local test index —
+/// keeps its listed facts and is checked as before.
+pub(super) fn facts_from_file<'a>(
+    p: &index::Project,
+    v: &'a index::Version,
+    path: &Path,
+) -> Result<Cow<'a, index::Version>, String> {
+    if p.source != horizon_addresses::MIRROR_SOURCE {
+        return Ok(Cow::Borrowed(v));
+    }
+    let facts = index::inspect(&p.kind, path)?;
+    let mut listed = v.clone();
+    listed.api = facts.api;
+    listed.side = facts.side;
+    listed.capabilities = facts.capabilities.into();
+    listed.requires = facts.requires;
+    if let Some(game) = facts.game {
+        listed.game = game;
+    }
+    Ok(Cow::Owned(listed))
+}
+
 /// Downloads the newest version of the registry's data pack `project` into `folder`, checked
 /// against the index as every registry file is (size, SHA-256, signature, `pack.mcmeta` and
 /// `data/`): the file and its version. [`installed::install_datapack`] puts it in a world.
@@ -997,9 +1029,12 @@ fn fetch_datapack_from(
     let v = newest(index, p)?;
     let file = &version_of(index, p, v).files[0];
     let path = fetch(file, folder, local, progress)?;
-    index::check_file(index, p, v, &path).inspect_err(|_| {
-        let _ = fs::remove_file(&path);
-    })?;
+    let checked = facts_from_file(p, v, &path)
+        .and_then(|listed| index::check_file(index, p, &listed, &path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        });
+    checked?;
     Ok((path, v.version.clone()))
 }
 
@@ -1311,16 +1346,20 @@ fn install_version_guarded(
         index::Kind::Shader => crate::game_shader_api::served(),
         _ => vec![horizon_shader_api::API.to_owned()],
     };
-    let checked = index::check_file_for(index, p, v, &path, &served).and_then(|trust| {
-        // Only Rust and TOML sources, for the mod the index names: nothing in it runs here.
-        match native {
-            true => index::native::Bundle::read(&path).and_then(|b| match b.manifest.id == p.id {
-                true => Ok(trust),
-                false => Err(format!("it is {}, not {}", b.manifest.id, p.id)),
-            }),
-            false => Ok(trust),
-        }
-    });
+    let checked = facts_from_file(p, v, &path)
+        .and_then(|listed| index::check_file_for(index, p, &listed, &path, &served))
+        .and_then(|trust| {
+            // Only Rust and TOML sources, for the mod the index names: nothing in it runs here.
+            match native {
+                true => {
+                    index::native::Bundle::read(&path).and_then(|b| match b.manifest.id == p.id {
+                        true => Ok(trust),
+                        false => Err(format!("it is {}, not {}", b.manifest.id, p.id)),
+                    })
+                }
+                false => Ok(trust),
+            }
+        });
     let trust = checked
         .and_then(|t| guard(&path).map(|()| t))
         .inspect_err(|_| {

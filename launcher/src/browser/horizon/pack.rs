@@ -4,7 +4,7 @@
 //! mods in `home/horizon-mods/`, each downloaded and checked against the index like any
 //! registry mod, turned on or off as the pack says. The pack's overrides (settings, resource
 //! packs, a mod's saved settings) are copied in once, when it is installed.
-use super::{fetch, index, install_version, local, newest, Index};
+use super::{facts_from_file, fetch, index, install_version, local, newest, Index};
 use crate::browser::{java, FileRef};
 use horizon_platform::mod_package::{index as idx, modpack::Modpack};
 use serde::{Deserialize, Serialize};
@@ -124,9 +124,11 @@ fn install_version_in(
     };
     let downloads = crate::modpacks::downloads()?;
     let path = fetch(&file, downloads.path(), local, &|f| progress(&line, f))?;
-    idx::check_file(index, p, v, &path).inspect_err(|_| {
-        let _ = fs::remove_file(&path);
-    })?;
+    facts_from_file(p, v, &path)
+        .and_then(|listed| idx::check_file(index, p, &listed, &path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
     let pack = Modpack::read(&path)?;
     let home = home(work);
     fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
